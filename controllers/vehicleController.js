@@ -1,0 +1,1478 @@
+const Vehicle = require('../models/vehicle');
+const InputHistory = require('../models/inputHistory');
+const User = require("../models/user");
+const { orderBy, round } = require('lodash');
+const axios = require('axios');
+const { freeTrailCount, monthNames } = require('../constants');
+const { HttpsProxyAgent } = require('https-proxy-agent');
+const xml2js = require('xml2js');
+require('dotenv').config();
+const cron = require('node-cron');
+// const { routes } = require('../models/routewiseEmission');
+const RoutewiseEmission = require('../models/routewiseEmission');
+const { getDistance } = require('../utils/findDistance');
+const htmlPdf = require('html-pdf-node');
+const s3 = require('../utils/awsS3');
+
+
+const { routes, sourceAndDestination } = require('../models/routewiseEmission');
+
+// const { extractCity } = require('../utils/extractCity');  // new helper
+
+const mongoose = require('mongoose');
+
+// const sourceAndDestination = ['Delhi', 'Mumbai', 'Bengaluru', 'Hyderabad', 'Lucknow', 'Varanasi', 'Kolkata', 'Chennai', 'Chandigarh', 'Pune', 'Nashik', 'Ahmedabad', 'Surat'];
+
+// const { getUlipToken } = require("../utils/ulipApiAccess.js");
+
+let ulipToken = '';
+
+// Function to fetch new ULIP token
+async function fetchNewULIPToken() {
+    const response = await axios.post('https://www.ulip.dpiit.gov.in/ulip/v1.0.0/user/login', {
+        username: process.env.ULIP_PROD_USER_NAME,
+        password: process.env.ULIP_PROD_PASSWORD
+    }, {
+        headers: {
+            'Content-Type': 'application/json',
+            'Accept': 'application/json'
+        }
+    });
+
+    // console.log("👉 ULIP login raw response:", response.data);
+    return response?.data?.response?.id; // This is the token
+}
+
+cron.schedule('*/30 * * * * *', async () => {
+    try {
+        ulipToken = await fetchNewULIPToken();
+        // console.log('ULIP token updated successfully:', ulipToken);
+    } catch (error) {
+        console.error('Error updating ULIP token:', error);
+    }
+});
+
+// ✅ Fetch token immediately at startup
+(async () => {
+    try {
+        ulipToken = await fetchNewULIPToken();
+        // console.log('✅ ULIP token initialized at startup:', ulipToken);
+    } catch (error) {
+        console.error('❌ Failed to fetch ULIP token at startup:', error.message);
+    }
+})();
+
+const { v4: uuidv4 } = require('uuid');
+
+function generateUuidNumber() {
+    const uniqueId = uuidv4().split('-')[0]; // Shorten the UUID
+    return `CERT-${uniqueId}`;
+}
+
+
+
+async function findByVehicleCategory(vehicleCategory) {
+    try {
+        const vehicles = await Vehicle.find({ category: vehicleCategory });
+
+        if (vehicles.length === 0) {
+            throw new Error('No vehicles found for the specified type');
+        }
+
+        return vehicles;
+    } catch (error) {
+        // Handle any errors that occur during the query
+        console.error('Error finding vehicles:', error.message);
+        return error.message;
+    }
+}
+
+async function parseXmlToJson(xml) {
+    try {
+        const parser = new xml2js.Parser({ explicitArray: false });
+        return (await parser.parseStringPromise(xml))?.VehicleDetails;
+    } catch (err) {
+        console.error('❌ XML parsing error:', err.message);
+        throw new Error('Failed to parse XML: ' + err.message);
+    }
+}
+
+
+
+
+async function findCO2Emission(req, res) {
+    try {
+        const {
+            VechileNumber,
+            SourcePincode,
+            DestinationPincode,
+            MobilisationDistance,
+            DeMobilisationDistance,
+            LoadedWeight,
+            gstin,
+            mobileNumber,
+        } = req.body;
+
+        // Find user by mobile number
+        const user = await User.findOne({ mobileNumber });
+        if (!user) {
+            return res.status(404).json({ error: "User not found with this mobile number" });
+        }
+
+        // Validate vehicle number
+        const vehicleNumber = VechileNumber.replace(" ", "").toUpperCase();
+        if (!/^[a-zA-Z0-9]+$/.test(vehicleNumber) || vehicleNumber.length > 10) {
+            return res.status(400).json({ error: 'Invalid vehicle number. Only alphanumeric characters are allowed.' });
+        }
+
+        if (!Number(SourcePincode) || SourcePincode.length !== 6 || !Number(DestinationPincode) || DestinationPincode.length !== 6) {
+            return res.status(400).json({ error: 'Invalid source or destination pincode' });
+        }
+
+        // Call ULIP API
+        const options = {
+            method: 'POST',
+            url: 'https://www.ulip.dpiit.gov.in/ulip/v1.0.0/VAHAN/01',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${ulipToken}`,
+            },
+            data: { vehiclenumber: vehicleNumber },
+        };
+
+        const vehicleData = await axios.request(options);
+        const vehicleDetails = vehicleData?.data?.response?.[0]?.response;
+
+        if (vehicleDetails?.includes('ULIPNICDC')) {
+            return res.status(404).json({ error: 'Non-Transport vehicle found' });
+        }
+
+        if (vehicleDetails?.includes('Vehicle Details not Found')) {
+            return res.status(404).json({ error: 'Vehicle not found' });
+        }
+
+        const vehicleJsonData = await parseXmlToJson(vehicleDetails);
+
+        const dateString = vehicleJsonData?.rc_regn_dt?.[0];
+        const date = new Date(dateString);
+        const year = date.getFullYear();
+        const vehicleCategory = vehicleJsonData?.rc_vch_catg;
+
+        const vechileCategories = await findByVehicleCategory(vehicleCategory);
+        const orderedVechileCategory = orderBy(vechileCategories, 'standardLadenWeight', 'desc');
+        const ladenWeight = vehicleJsonData?.[0]?.rc_gvw - vehicleJsonData?.[0]?.rc_unld_wt;
+        const nearestVechileCategory = orderedVechileCategory.filter(v => v.standardLadenWeight <= ladenWeight);
+        const otherDetails = nearestVechileCategory.length ? nearestVechileCategory[0] : orderedVechileCategory[orderedVechileCategory.length - 1];
+
+        const { distanceString } = await getDistance(SourcePincode, DestinationPincode);
+        const distance = parseFloat(distanceString.replace(/[^\d.]/g, ''));
+        if (!distance) return res.status(404).json({ error: 'Invalid pin' });
+
+        let co2Emission = 0;
+
+        if (vehicleJsonData.rc_fuel_desc[0] !== 'ELECTRIC(BOV)') {
+            if (year >= 2021) {
+                co2Emission = (LoadedWeight > 0.5 * otherDetails.standardLadenWeight)
+                    ? distance * otherDetails.co2EPercentageAbove2021
+                    : distance * otherDetails.co2EPercentageAbove2021 * otherDetails.lodedVehicleNomalizationPercentage;
+            } else {
+                co2Emission = (LoadedWeight > 0.5 * otherDetails.standardLadenWeight)
+                    ? distance * otherDetails.co2EPercentageBelow2021
+                    : distance * otherDetails.co2EPercentageBelow2021 * otherDetails.lodedVehicleNomalizationPercentage;
+            }
+
+            const mobilisationDistance = MobilisationDistance ? Number(MobilisationDistance) : 0;
+            const deMobilisationDistance = DeMobilisationDistance ? Number(DeMobilisationDistance) : 0;
+
+            if (mobilisationDistance || deMobilisationDistance) {
+                const extraDistance = mobilisationDistance + deMobilisationDistance;
+                co2Emission += (year >= 2021)
+                    ? extraDistance * otherDetails.co2EPercentageAbove2021 * otherDetails.emptyVehicleNomalizationPercentage
+                    : extraDistance * otherDetails.co2EPercentageBelow2021 * otherDetails.emptyVehicleNomalizationPercentage;
+            }
+        }
+
+        // Save input history
+        const currentDate = new Date();
+        const month = monthNames[currentDate.getMonth()];
+        const certificateIssueDate = `${month} ${currentDate.getDate()}, ${currentDate.getFullYear()}`;
+        const certificateNumber = generateUuidNumber();
+
+        const inputHistory = await InputHistory.create({
+            vehicleNumber,
+            sourcePincode: SourcePincode,
+            destinationPincode: DestinationPincode,
+            lodedWeight: LoadedWeight,
+            mobilizationDistance: MobilisationDistance,
+            deMobilizationDistance: DeMobilisationDistance,
+            carbonFootprint: co2Emission,
+            certificateNumber,
+            user: user._id, // fixed here
+            fuelType: vehicleJsonData?.rc_fuel_desc?.[0],
+            distance,
+        });
+
+        await addco2EmissionToRoute(user._id, round(co2Emission, 2), SourcePincode, DestinationPincode);
+
+        return res.status(201).json({
+            co2Emission: round(co2Emission, 2),
+            vehicleNumber,
+            certificateIssueDate,
+            certificateNumber,
+            id: inputHistory._id
+        });
+
+    } catch (error) {
+        console.log('Server error: ', error);
+        return res.status(500).json({ error: error.message });
+    }
+}
+
+const savePdfFromFrontend = async (req, res) => {
+  try {
+    const { html, userId, id } = req.body;
+    console.log("📥 Incoming request =>", { userId, id, htmlLength: html?.length });
+
+    if (!html || !userId || !id) {
+      return res.status(400).json({ success: false, error: 'html, userId, and id are required' });
+    }
+
+    // ✅ 1️⃣ Generate PDF buffer
+    const file = { content: html };
+    const pdfOptions = {
+      format: 'A4',
+      printBackground: true,   // Important: renders background colors & images
+      margin: { top: '20px', bottom: '20px', left: '20px', right: '20px' }
+    };
+
+    const pdfBuffer = await htmlPdf.generatePdf(file, pdfOptions);
+    console.log("✅ PDF buffer generated, size:", pdfBuffer.length, "bytes");
+
+    if (!pdfBuffer || pdfBuffer.length < 1000) {
+      throw new Error('PDF generation failed or PDF is too small');
+    }
+
+    // ✅ 2️⃣ Upload PDF to S3
+    const key = `certificates/${id}.pdf`;
+    const uploadResponse = await s3.upload({
+      Bucket: process.env.AWS_BUCKET_NAME,
+      Key: key,
+      Body: pdfBuffer,
+      ContentType: 'application/pdf',
+      ACL: 'private'
+    }).promise();
+
+    console.log("✅ S3 upload response:", uploadResponse);
+
+    // ✅ 3️⃣ Save S3 URL in MongoDB
+    const inputHistory = await InputHistory.findById(id);
+    if (inputHistory) {
+      inputHistory.pdfUrl = uploadResponse.Location;
+      await inputHistory.save();
+      console.log("✅ PDF URL saved in DB:", inputHistory.pdfUrl);
+    }
+
+    // ✅ 4️⃣ Generate presigned URL (1 hour expiry)
+    const signedUrl = s3.getSignedUrl('getObject', {
+      Bucket: process.env.AWS_BUCKET_NAME,
+      Key: key,
+      Expires: 60 * 60
+    });
+
+    console.log("🔑 Presigned URL generated:", signedUrl);
+
+    // ✅ 5️⃣ Send response
+    res.status(200).json({
+      success: true,
+      signedUrl,   // for frontend
+      url: uploadResponse.Location
+    });
+
+  } catch (err) {
+    console.error('❌ savePdfFromFrontend error:', err);
+    res.status(500).json({ success: false, error: err.message || 'PDF save failed' });
+  }
+};
+
+
+// const savePdfFromFrontend = async (req, res) => {
+//   try {
+//     const { html, userId, id } = req.body;
+//     console.log("📥 Incoming request =>", { userId, id, htmlLength: html?.length });
+
+//     if (!html || !userId || !id) {
+//       return res.status(400).json({ success: false, error: 'html, userId, and id are required' });
+//     }
+
+//     // 1️⃣ Generate PDF buffer
+//     const file = { content: html };
+//     const pdfBuffer = await htmlPdf.generatePdf(file, { format: 'A4' });
+//     console.log("✅ PDF buffer generated, size:", pdfBuffer.length, "bytes");
+
+//     // 2️⃣ Upload PDF to S3
+//     const key = `certificates/${id}.pdf`;
+//     const uploadResponse = await s3.upload({
+//       Bucket: process.env.AWS_BUCKET_NAME,
+//       Key: key,
+//       Body: pdfBuffer,
+//       ContentType: 'application/pdf',
+//       ACL: 'private' // or 'public-read' if you want direct access
+//     }).promise();
+
+//     console.log("✅ S3 upload response:", uploadResponse);
+
+//     // 3️⃣ Save S3 URL in MongoDB
+//     const inputHistory = await InputHistory.findById(id);
+//     if (inputHistory) {
+//       inputHistory.pdfUrl = uploadResponse.Location;
+//       await inputHistory.save();
+//       console.log("✅ PDF URL saved in DB:", inputHistory.pdfUrl);
+//     }
+
+//     // 4️⃣ Generate presigned URL (valid for 1 hour)
+//     const signedUrl = s3.getSignedUrl('getObject', {
+//       Bucket: process.env.AWS_BUCKET_NAME,
+//       Key: key,
+//       Expires: 60 * 60, // 1 hour
+//     });
+
+//     console.log("🔑 Presigned URL generated:", signedUrl);
+
+//     // 5️⃣ Send response
+//     res.status(200).json({
+//       success: true,
+//       signedUrl,          // use this in frontend
+//       url: uploadResponse.Location
+//     });
+
+//   } catch (err) {
+//     console.error('❌ savePdfFromFrontend error:', err);
+//     res.status(500).json({ success: false, error: err.message || 'PDF save failed' });
+//   }
+// };
+
+// const savePdfFromFrontend = async (req, res) => {
+//   try {
+//     const { html, userId, id } = req.body;
+//     console.log("📥 Incoming request =>", { userId, id, htmlLength: html?.length });
+
+//     if (!html || !userId || !id) {
+//       console.error("❌ Missing fields:", { html: !!html, userId, id });
+//       return res.status(400).json({ success: false, error: 'html, userId, and id are required' });
+//     }
+
+//     // 1️⃣ Generate PDF buffer
+//     const file = { content: html };
+//     const pdfBuffer = await htmlPdf.generatePdf(file, { format: 'A4' });
+//     console.log("✅ PDF buffer generated, size:", pdfBuffer.length, "bytes");
+
+//     // 2️⃣ Upload PDF to S3 (❌ no ACL)
+//     const key = `certificates/${id}.pdf`;
+//     console.log("📤 Uploading to S3 =>", { bucket: process.env.AWS_BUCKET_NAME, key });
+
+//     const uploadResponse = await s3.upload({
+//       Bucket: process.env.AWS_BUCKET_NAME,
+//       Key: key,
+//       Body: pdfBuffer,
+//       ContentType: 'application/pdf'
+//     }).promise();
+
+//     console.log("✅ S3 upload response:", uploadResponse);
+
+//     // 3️⃣ Save S3 URL in MongoDB
+//     const inputHistory = await InputHistory.findById(id);
+//     if (inputHistory) {
+//       inputHistory.pdfUrl = uploadResponse.Location;
+//       await inputHistory.save();
+//       console.log("✅ PDF URL saved in DB:", inputHistory.pdfUrl);
+//     } else {
+//       console.warn("⚠️ No InputHistory found for id:", id);
+//     }
+
+//     // 4️⃣ Generate presigned URL
+//     const signedUrl = s3.getSignedUrl('getObject', {
+//       Bucket: process.env.AWS_BUCKET_NAME,
+//       Key: key,
+//       Expires: 60 * 60 // 1 hour
+//     });
+//     console.log("🔑 Presigned URL generated:", signedUrl);
+
+//     // 5️⃣ Response
+//     res.status(200).json({ 
+//       success: true, 
+//       signedUrl,   // frontend should use this for download
+//       url: uploadResponse.Location // raw S3 URL (may not be public)
+//     });
+
+//   } catch (err) {
+//     console.error('❌ savePdfFromFrontend error:', err);
+//     res.status(500).json({ success: false, error: err.message || 'PDF save failed' });
+//   }
+// };
+
+
+// const savePdfFromFrontend = async (req, res) => {
+//   try {
+//     const { html, userId, id } = req.body;
+//     console.log("aws data", html, userId, id);
+
+//     if (!html || !userId || !id) {
+//       return res.status(400).json({ success: false, error: 'html, userId, and id are required' });
+//     }
+
+//     // 1️⃣ Generate PDF buffer
+//     const file = { content: html };
+//     const pdfBuffer = await htmlPdf.generatePdf(file, { format: 'A4' });
+
+//     // 2️⃣ Upload PDF to S3 (❌ remove ACL)
+//     const key = `certificates/${id}.pdf`;
+//     const uploadResponse = await s3.upload({
+//       Bucket: process.env.AWS_BUCKET_NAME,
+//       Key: key,
+//       Body: pdfBuffer,
+//       ContentType: 'application/pdf'
+//     }).promise();
+
+//     // 3️⃣ Save S3 URL in MongoDB
+//     const inputHistory = await InputHistory.findById(id);
+//     if (inputHistory) {
+//       inputHistory.pdfUrl = uploadResponse.Location; // this will be the S3 path
+//       await inputHistory.save();
+//     }
+
+//     // 4️⃣ Generate presigned URL (secure download link)
+//     const signedUrl = s3.getSignedUrl('getObject', {
+//       Bucket: process.env.AWS_BUCKET_NAME,
+//       Key: key,
+//       Expires: 60 * 60 // 1 hour
+//     });
+
+//     res.status(200).json({ 
+//       success: true, 
+//       signedUrl,   // frontend should use this for download
+//       url: uploadResponse.Location // raw S3 URL (may not be public)
+//     });
+
+//   } catch (err) {
+//     console.error('❌ savePdfFromFrontend error:', err);
+//     res.status(500).json({ success: false, error: err.message || 'PDF save failed' });
+//   }
+// };
+
+// const savePdfFromFrontend = async (req, res) => {
+//   try {
+//     const { html, userId, id } = req.body;
+//     console.log("aws data", html, userId, id);
+
+//     if (!html || !userId || !id) {
+//       return res
+//         .status(400)
+//         .json({ success: false, error: "html, userId, and id are required" });
+//     }
+
+//     // 1️⃣ Generate PDF buffer
+//     const file = { content: html };
+//     const pdfBuffer = await htmlPdf.generatePdf(file, { format: "A4" });
+
+//     // 2️⃣ Upload PDF to S3 (🚫 no ACL)
+//     const key = `certificates/${id}.pdf`;
+//     const uploadResponse = await s3
+//       .upload({
+//         Bucket: process.env.AWS_BUCKET_NAME,
+//         Key: key,
+//         Body: pdfBuffer,
+//         ContentType: "application/pdf",
+//       })
+//       .promise();
+
+//     // 3️⃣ Save S3 URL in MongoDB
+//     const inputHistory = await InputHistory.findById(id);
+//     if (inputHistory) {
+//       inputHistory.pdfUrl = `s3://${process.env.AWS_BUCKET_NAME}/${key}`;
+//       await inputHistory.save();
+//     }
+
+//     // 4️⃣ Generate presigned URL (safe access for frontend)
+//     const signedUrl = s3.getSignedUrl("getObject", {
+//       Bucket: process.env.AWS_BUCKET_NAME,
+//       Key: key,
+//       Expires: 60 * 60, // 1 hour
+//     });
+
+//     // 5️⃣ Send response
+//     res.status(200).json({
+//       success: true,
+//       signedUrl, // ✅ frontend should use this
+//       url: uploadResponse.Location, // optional debug
+//     });
+//   } catch (err) {
+//     console.error("❌ savePdfFromFrontend error:", err);
+//     res
+//       .status(500)
+//       .json({ success: false, error: err.message || "PDF save failed" });
+//   }
+// };
+
+// const savePdfFromFrontend = async (req, res) => {
+//   try {
+//     const { html, userId, id } = req.body;
+//     console.log("aws data", html, userId, id);
+
+//     if (!html || !userId || !id) {
+//       return res.status(400).json({ success: false, error: 'html, userId, and id are required' });
+//     }
+
+//     // 1️⃣ Generate PDF buffer
+//     const file = { content: html };
+//     const pdfBuffer = await htmlPdf.generatePdf(file, { format: 'A4' });
+
+//     // 2️⃣ Upload PDF to S3
+//     const key = `certificates/${id}.pdf`;
+//     const uploadResponse = await s3.upload({
+//       Bucket: process.env.AWS_BUCKET_NAME,
+//       Key: key,
+//       Body: pdfBuffer,
+//       ContentType: 'application/pdf',
+//       ACL: "public-read" 
+//     }).promise();
+
+//     // 3️⃣ Save S3 URL in MongoDB
+//     const inputHistory = await InputHistory.findById(id);
+//     if (inputHistory) {
+//       inputHistory.pdfUrl = uploadResponse.Location;
+//       await inputHistory.save();
+//     }
+
+//     // 4️⃣ Generate presigned URL (v2 style)
+//     const signedUrl = s3.getSignedUrl('getObject', {
+//       Bucket: process.env.AWS_BUCKET_NAME,
+//       Key: key,
+//       Expires: 60 * 60, // 1 hour
+//     });
+
+// res.status(200).json({ 
+//   success: true, 
+//   signedUrl,   // 👈 frontend ye use kare
+//   url: uploadResponse.Location // optional, mainly debug ke liye
+// });
+
+
+//   } catch (err) {
+//     console.error('❌ savePdfFromFrontend error:', err);
+//     res.status(500).json({ success: false, error: err.message || 'PDF save failed' });
+//   }
+// };
+
+
+
+const addco2EmissionToRoute = async (user, co2Emission, sourceDetails, destinationDetails) => {
+    try {
+        const regex = new RegExp(sourceAndDestination.join("|"), "i");
+        const sourceMatch = sourceDetails.match(regex);
+        const destinationMatch = destinationDetails.match(regex);
+
+        const source = sourceMatch ? sourceMatch[0] : null;
+        const destination = destinationMatch ? destinationMatch[0] : null;
+
+        if (!source || !destination) {
+            console.error("Source or Destination not found in predefined list.");
+            return;
+        }
+
+        // Determine the route correctly
+        const route = routes.includes(`${source}-${destination}`)
+            ? `${source}-${destination}`
+            : routes.includes(`${destination}-${source}`)
+                ? `${destination}-${source}`
+                : "Other Routes";
+
+        // Find the emission record for the route
+        let routewiseEmissionData = await RoutewiseEmission.findOne({ user, route });
+
+        if (!routewiseEmissionData) {
+            // Create a new entry if no existing record is found
+            routewiseEmissionData = new RoutewiseEmission({ user, route, emission: 0 });
+        }
+
+        // Update total emission
+        routewiseEmissionData.totalEmission += Number(co2Emission);
+
+        // Save the updated record
+        await routewiseEmissionData.save();
+
+        // console.log(`Updated emissions for route ${route}: ${routewiseEmissionData.totalEmission}`);
+    } catch (error) {
+        console.error("Error updating CO2 emissions:", error);
+    }
+};
+
+async function getCarbonFootPrints(req, res) {
+    try {
+        // const ulipToken = getUlipToken();
+        const {
+            VechileNumber,
+            SourcePincode,
+            DestinationPincode,
+            MobilisationDistance,
+            DeMobilisationDistance,
+            LoadedWeight,
+            // gstin,
+            // userId
+        } = req.body;
+        // const user = await User.findOneAndUpdate(userId, { gstin });
+        const vehicleNumber = VechileNumber.replace(" ", '').toUpperCase();
+        const options = {
+            method: 'POST',
+            url: 'https://www.ulip.dpiit.gov.in/ulip/v1.0.0/VAHAN/01',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${ulipToken}`,
+            },
+            data: {
+                vehiclenumber: vehicleNumber,
+            },
+        };
+
+        // Validate vehicle number
+        if (!/^[a-zA-Z0-9]+$/.test(vehicleNumber) || vehicleNumber.length > 10) {
+            return res.status(400).json({ error: 'Invalid vehicle number. Only alphanumeric characters are allowed.' });
+        }
+
+        if (!Number(SourcePincode) || SourcePincode.length != 6 || !Number(DestinationPincode) || DestinationPincode.length != 6) {
+            throw new Error('Invalid source or destination pincode');
+        }
+
+        const vehicleData = await axios.request(options);
+        const vehicleDetails = vehicleData?.data?.response?.[0]?.response;
+
+        // console.log('EV-Respose: ', vehicleData?.data?.response?.[0]?.response);
+        // console.log((vehicleData?.data?.response?.[0]?.response).includes('ULIPNICDC')) 
+
+        //  ULIPNICDC is not authorized to access Non-Transport vehicle data
+        if (vehicleDetails.includes('ULIPNICDC')) {
+            return res.status(404).json({ error: 'Non-Transport vehicle found' });
+        }
+
+        //  Vehicle Details not Found
+        if (vehicleDetails.includes('Vehicle Details not Found')) {
+            return res.status(404).json({ error: 'Vehicle not found' });
+        }
+
+        // rc_fuel_desc: ELECTRIC(BOV)
+
+        // get vechileInfo using vehicle number
+        // console.log('vehicleData', vehicleXMLData);
+        const vehicleJsonData = (await parseXmlToJson(vehicleDetails));
+        // console.log('vehicleDataType : ', typeof (vehicleJsonData));
+        // console.log('vehicleData : ', vehicleJsonData);
+
+
+        // const vehicleInfo = vehicleData.data;
+        // console.log('vehicleInfo',vehicleJsonData)
+        const dateString = vehicleJsonData?.rc_regn_dt?.[0];
+        const date = new Date(dateString);
+        const year = date.getFullYear();
+        const vehicleCategory = vehicleJsonData?.rc_vch_catg;
+        // console.log('vehicleCategory', vehicleCategory);
+        // const vehicleOwner = vehicleJsonData?.rc_owner_name?.[0];
+
+        // get other details for vechileType
+        const vechileCategories = await findByVehicleCategory(vehicleCategory);
+        const orderedVechileCategory = orderBy(vechileCategories, 'standardLadenWeight', 'desc');
+        const ladenWeight = vehicleJsonData?.[0]?.rc_gvw - vehicleJsonData?.[0]?.rc_unld_wt;
+        const nearestVechileCategory = orderedVechileCategory.filter(v => v.standardLadenWeight <= ladenWeight);
+
+        const otherDetails = nearestVechileCategory.length ? nearestVechileCategory[0] : orderedVechileCategory[orderedVechileCategory.length - 1];
+        // console.log('otherDetails', otherDetails);
+        const { distanceString, source, destination } = await getDistance(SourcePincode, DestinationPincode);
+        // console.log('disString', distanceString);
+        const distance = parseFloat(distanceString.replace(/[^\d.]/g, '')); // Removes non-numeric characters and parses as float
+
+        if (!distance) {
+            return res.status(404).json({ error: 'Invalid pin' });
+        }
+
+        // function getRandomNumber(min, max) {
+        //     return Math.floor(Math.random() * (max - min + 1)) + min;
+        // }
+
+        // 1000 kg co2 emission is equivalent to 12 trees
+
+        let co2Emission = 0;
+
+        if (vehicleJsonData.rc_fuel_desc[0] !== 'ELECTRIC(BOV)') {
+            if (year >= 2021) {
+                // console.log('above2021', otherDetails.co2EPercentageAbove2021);
+                if (round((LoadedWeight), 2) > (0.5 * otherDetails.standardLadenWeight)) {
+                    co2Emission = distance * otherDetails.co2EPercentageAbove2021;
+                } else {
+                    co2Emission = distance * otherDetails.co2EPercentageAbove2021 * otherDetails.lodedVehicleNomalizationPercentage;
+                }
+            } else {
+                // console.log('below2021', otherDetails.co2EPercentageBelow2021);
+                if (round((LoadedWeight), 2) > (0.5 * otherDetails.standardLadenWeight)) {
+                    co2Emission = distance * otherDetails.co2EPercentageBelow2021;
+                } else {
+                    // console.log(otherDetails)
+                    co2Emission = distance * otherDetails.co2EPercentageBelow2021 * otherDetails.lodedVehicleNomalizationPercentage;
+                }
+            }
+
+            const mobilisationDistance = MobilisationDistance?.length ? Number(MobilisationDistance) : '';
+            const deMobilisationDistance = DeMobilisationDistance?.length ? Number(DeMobilisationDistance) : '';
+
+            if (mobilisationDistance || deMobilisationDistance) {
+                // console.log('extraDistance', (mobilisationDistance + deMobilisationDistance));
+                if (year >= 2021) {
+                    co2Emission = co2Emission + (MobilisationDistance + DeMobilisationDistance) * otherDetails.co2EPercentageAbove2021 * otherDetails.emptyVehicleNomalizationPercentage;
+                }
+                else {
+                    co2Emission = co2Emission + (MobilisationDistance + DeMobilisationDistance) * otherDetails.co2EPercentageBelow2021 * otherDetails.emptyVehicleNomalizationPercentage;
+                }
+            }
+        }
+
+        // console.log('overallEmission', co2Emission);
+        let currentDate = new Date();
+        let month = monthNames[currentDate.getMonth()];
+
+        // // Formulate the desired date string
+        const certificateIssueDate = `${month} ${currentDate.getDate()}, ${currentDate.getFullYear()}`;
+
+        // const inputHistory = await InputHistory.create({
+        //     vehicleNumber,
+        //     sourcePincode: SourcePincode,
+        //     destinationPincode: DestinationPincode,
+        //     lodedWeight: LoadedWeight,
+        //     mobilizationDistance: MobilisationDistance,
+        //     deMobilizationDistance: DeMobilisationDistance,
+        //     carbonFootprint: co2Emission,
+        //     certificateNumber,
+        //     user: "",
+        //     fuelType: vehicleJsonData?.rc_fuel_desc?.[0],
+        //     distance,
+        // });
+
+        return res.status(201).json({
+            co2Emission: round(co2Emission, 2),
+            vehicleNumber,
+            certificateIssueDate,
+            certificateNumber: generateUuidNumber()
+        });
+    } catch (error) {
+        if (error.response) {
+            return res.status(404).json({ error: 'Failed to load response' });
+        }
+        // console.log('error is : ', error.message)
+        return res.status(404).json({ error: error.message });
+    }
+}
+
+async function getCarbonFootprintByVehicleNumber(req, res) {
+    try {
+        const { vehicleNumber } = req.params;
+
+        // Validate vehicle number
+        if (!vehicleNumber || !/^[a-zA-Z0-9]+$/.test(vehicleNumber)) {
+            return res.status(400).json({ error: 'Invalid vehicle number.' });
+        }
+
+        // Fetch data from InputHistory for the vehicle number
+        const data = await InputHistory.aggregate([
+            { $match: { vehicleNumber: vehicleNumber } }, // Match the vehicle number
+            {
+                $project: {
+                    carbonFootprint: { $toDouble: "$carbonFootprint" }, // Ensure carbonFootprint is treated as a number
+                    createdAt: 1, // Include the createdAt field
+                }
+            },
+            {
+                $group: {
+                    _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, // Group by date
+                    totalEmission: { $sum: "$carbonFootprint" }, // Sum of emissions per day
+                }
+            },
+            { $sort: { "_id": 1 } }, // Sort by date ascending
+        ]);
+
+        if (data.length === 0) {
+            return res.status(404).json({ error: 'No carbon footprint data found for this vehicle number.' });
+        }
+
+        // Format the response
+        const response = data.map(item => ({
+            date: item._id,
+            carbonFootprint: item.totalEmission.toFixed(2),
+        }));
+
+        return res.status(200).json({
+            vehicleNumber,
+            carbonFootprintData: response,
+        });
+    } catch (error) {
+        console.error('Error fetching carbon footprint data:', error);
+        return res.status(500).json({ error: 'Internal server error.' });
+    }
+}
+
+async function getCarbonFootprintByVehicleNumberbydate(req, res) {
+    try {
+        const { vehicleNumber, startDate, endDate, daily, last7days, last15days, monthly } = req.query;
+
+        if (!vehicleNumber || !/^[a-zA-Z0-9]+$/.test(vehicleNumber)) {
+            return res.status(400).json({ error: 'Invalid vehicle number.' });
+        }
+
+        let start = startDate && startDate.length > 0 ? new Date(startDate) : new Date(); // Default to provided startDate
+        let end = endDate && endDate.length > 0 ? new Date(endDate) : new Date();     // Default to provided endDate
+
+        if (daily === "true") {
+            start = new Date(); // Start of today
+            end = new Date();   // End of today
+        }
+
+        if (last7days === "true") {
+            start = new Date(); // Set start to today
+            start.setDate(start.getDate() - 7); // Go back 7 days
+            end = new Date();   // End is today
+        }
+
+        if (last15days === "true") {
+            start = new Date(); // Set start to today
+            start.setDate(start.getDate() - 15); // Go back 15 days
+            end = new Date();   // End is today
+        }
+
+        if (monthly === "true") {
+            start = new Date(); // Set start to today
+            start.setDate(start.getDate() - 30); // Go back 30 days
+            end = new Date();   // End is today
+        }
+
+        if (!start || !end) {
+            return res.status(400).json({ error: 'Start and End dates are required.' });
+        }
+
+        // Format start to the beginning of the day
+        start.setHours(0, 0, 0, 0);
+
+        // Format end to the end of the day
+        end.setHours(23, 59, 59, 999);
+
+        // console.log('start', start, 'end', end);
+
+        const data = await InputHistory.aggregate([
+            {
+                $match: {
+                    vehicleNumber: vehicleNumber,
+                    createdAt: { $gte: start, $lte: end },
+                },
+            },
+            {
+                $project: {
+                    carbonFootprint: { $toDouble: "$carbonFootprint" }, // Convert carbonFootprint to a number
+                    createdAt: 1, // Include the createdAt field
+                },
+            },
+            {
+                $group: {
+                    _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+                    totalEmission: { $sum: "$carbonFootprint" },
+                },
+            },
+            { $sort: { "_id": 1 } },
+        ]);
+
+        if (data.length === 0) {
+            return res.status(404).json({ error: 'No carbon footprint data found for this vehicle number in the given date range.' });
+        }
+
+        const response = data.map(item => ({
+            date: item._id,
+            carbonFootprint: item.totalEmission.toFixed(2),
+        }));
+
+        return res.status(200).json({
+            vehicleNumber,
+            startDate,
+            endDate,
+            carbonFootprintData: response,
+        });
+    } catch (error) {
+        console.error('Error fetching carbon footprint data:', error);
+        return res.status(500).json({ error: 'Internal server error.' });
+    }
+}
+
+async function getFuelTypeByVehicleNumber(req, res) {
+    try {
+        const { vehicleNumber } = req.params;
+
+        // Find the document based on vehicleNumber
+        const inputRecord = await InputHistory.findOne({ vehicleNumber });
+
+        if (!inputRecord) {
+            return res.status(404).json({
+                success: false,
+                message: `No record found for vehicle number: ${vehicleNumber}`
+            });
+        }
+
+        // Respond with the fuelType
+        res.status(200).json({
+            success: true,
+            fuelType: inputRecord.fuelType
+        });
+    } catch (error) {
+        console.error('Error fetching fuelType by vehicle number:', error);
+        res.status(500).json({
+            success: false,
+            message: 'Internal server error',
+            error: error.message
+        });
+    }
+};
+
+async function getCarbonFootprintByDieselVehiclesAllTime(req, res) {
+    try {
+        const fuelType = "ALL"; // Ensure the case matches your database
+        let matchStage = {};
+
+if (fuelType && fuelType !== "ALL") {
+  matchStage.fuelType = fuelType; // filter by specific fuelType
+}
+        
+
+        // Aggregate query for fetching diesel vehicle carbon footprint data
+        const data = await InputHistory.aggregate([
+            {
+                $match: matchStage
+            },
+            {
+                $project: {
+                    carbonFootprint: { $toDouble: "$carbonFootprint" }, // Convert carbonFootprint to a number
+                    createdAt: 1, // Include createdAt field
+                },
+            },
+            {
+                $group: {
+                    _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, // Group by date
+                    totalEmission: { $sum: "$carbonFootprint" }, // Sum carbonFootprint for each date
+                },
+            },
+            {
+                $sort: { "_id": 1 }, // Sort by date in ascending order
+            },
+        ]);
+
+        // Check if data is empty
+        if (!data || data.length === 0) {
+            return res.status(404).json({
+                error: 'No carbon footprint data found for diesel vehicles.',
+            });
+        }
+
+        // Format the response data
+        const response = data.map((item) => ({
+            date: item._id, // Date in YYYY-MM-DD format
+            carbonFootprint: item.totalEmission.toFixed(2), // Format the carbon footprint to 2 decimal places
+        }));
+
+        return res.status(200).json({
+            fuelType,
+            carbonFootprintData: response,
+        });
+    } catch (error) {
+        console.error('Error fetching carbon footprint data for diesel vehicles:', error);
+        return res.status(500).json({
+            error: 'Internal server error.',
+        });
+    }
+}
+
+async function getCarbonFootprintByDieselVehiclesByDate1(req, res) {
+    try {
+        const { userId } = req.params;
+
+        // Validate userId
+        if (!mongoose.Types.ObjectId.isValid(userId)) {
+            return res.status(400).json({ error: 'Invalid user ID.' });
+        }
+
+        // Fetch diesel vehicle data without grouping
+        const data = await InputHistory.aggregate([
+            {
+                $match: {
+                    user: new mongoose.Types.ObjectId(userId), // Convert userId to ObjectId
+                }
+            },
+            {
+                $project: {
+                    carbonFootprint: {
+                        $ifNull: [{ $toDouble: "$carbonFootprint" }, 0]  // Default 0 if null
+                    },
+                    distance: {
+                        $ifNull: [{ $toDouble: "$distance" }, 0]  // Default 0 if null
+                    },
+                    createdAt: 1,
+                    vehicleNumber: 1,
+                    fuelType: 1,
+                    updatedAt: 1
+                }
+            },
+            {
+                $sort: { createdAt: 1 } // Sort by createdAt timestamp
+            }
+        ]);
+
+        if (data.length === 0) {
+            return res.status(404).json({ error: 'No diesel vehicle data found for the given user ID.' });
+        }
+
+        // Format the response
+        const response = data.map(item => ({
+    date: item.createdAt ? new Date(item.createdAt).toISOString().split('T')[0] : null,
+    vehicleNumber: item.vehicleNumber || "Unknown",
+    carbonFootprint: (item.carbonFootprint || 0).toFixed(2),
+    totalDistance: (item.distance || 0).toFixed(2),
+    fuelType: item.fuelType || "Unknown",
+    updatedAt: item.updatedAt ? new Date(item.updatedAt).toISOString() : new Date().toISOString(),
+    pdfUrl: item.pdfUrl || null
+}));
+
+        return res.status(200).json({
+            userId,
+            carbonFootprintData: response,
+            message: `Diesel vehicle carbon footprint and distance listed separately for user ID ${userId}`
+        });
+    } catch (error) {
+        console.error('Error fetching diesel vehicle carbon footprint by date and vehicle:', error);
+        return res.status(500).json({ error: 'Internal server error.' });
+    }
+}
+
+async function getCarbonFootprintByDieselVehiclesByDate(req, res) {
+    try {
+        const { userId } = req.params;
+
+        // Validate userId
+        if (!mongoose.Types.ObjectId.isValid(userId)) {
+            return res.status(400).json({ error: 'Invalid user ID.' });
+        }
+
+        // Fetch and group diesel vehicle data by date
+        const data = await InputHistory.aggregate([
+            {
+                $match: {
+                    user: new mongoose.Types.ObjectId(userId), // Convert userId to ObjectId
+                }
+            },
+            {
+                $project: {
+                    carbonFootprint: { $toDouble: "$carbonFootprint" }, // Ensure carbonFootprint is treated as a number
+                    distance: { $toDouble: "$distance" }, // Ensure distance is treated as a number
+                    createdAt: 1,
+                    vehicleNumber: 1,
+                    fuelType: 1,
+                    updatedAt: 1
+                }
+            },
+            {
+                $group: {
+                    _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, // Group by date
+                    totalEmission: { $sum: "$carbonFootprint" }, // Sum of emissions for each date
+                    totalDistance: { $sum: "$distance" }, // Sum of distances for each date
+                    vehicleNumber: { $first: "$vehicleNumber" }, // Take the first vehicleNumber in each group
+                    fuelType: { $first: "$fuelType" }, // Take the first fuelType in each group
+                    updatedAt: { $first: "$updatedAt" } // Take the first updatedAt in each group
+                }
+            },
+            { $sort: { "_id": 1 } } // Sort by date ascending
+        ]);
+
+        if (data.length === 0) {
+            return res.status(404).json({ error: 'No diesel vehicle data found for the given user ID.' });
+        }
+
+        // Format the response
+        const response = data.map(item => ({
+            date: item._id,
+            carbonFootprint: item.totalEmission.toFixed(2), // Limit to 2 decimal places
+            totalDistance: item.totalDistance.toFixed(2), // Limit to 2 decimal places
+            vehicleNumber: item.vehicleNumber,
+            fuelType: item.fuelType,
+            updatedAt: item.updatedAt
+        }));
+
+        return res.status(200).json({
+            userId,
+            carbonFootprintData: response,
+            message: `Diesel vehicle carbon footprint and distance grouped by date for user ID ${userId}`
+        });
+    } catch (error) {
+        console.error('Error fetching diesel vehicle carbon footprint by date:', error);
+        return res.status(500).json({ error: 'Internal server error.' });
+    }
+}
+
+const ownerVehicleInfo = async (req, res) => {
+    try {
+        const { userId } = req.params; // Extract userId from request parameters
+        const { startDate, endDate, daily, last7days, last15days, monthly, yearly, last5years, all } = req.query; // Extract timestamps from query parameters
+
+        if (!mongoose.Types.ObjectId.isValid(userId)) {
+            return res.status(400).json({ error: 'Invalid user ID.' });
+        }
+
+        let start = startDate && startDate.length > 0 ? new Date(startDate) : new Date(); // Default to provided startDate
+        let end = endDate && endDate.length > 0 ? new Date(endDate) : new Date();     // Default to provided endDate
+
+        if (daily === "true") {
+            start = new Date(); // Start of today
+            end = new Date();   // End of today
+        }
+
+        if (last7days === "true") {
+            start = new Date(); // Set start to today
+            start.setDate(start.getDate() - 7); // Go back 7 days
+            end = new Date();   // End is today
+        }
+
+        if (last15days === "true") {
+            start = new Date(); // Set start to today
+            start.setDate(start.getDate() - 15); // Go back 15 days
+            end = new Date();   // End is today
+        }
+
+        if (monthly === "true") {
+            start = new Date(); // Set start to today
+            start.setDate(start.getDate() - 30); // Go back 30 days
+            end = new Date();   // End is today
+        }
+
+
+        if (yearly === "true") {
+            start = new Date(); // Set start to today
+            start.setFullYear(start.getFullYear());
+            start.setMonth(0, 1);
+            end = new Date();   // End is today
+        }
+
+        if (last5years === "true") {
+            start = new Date(); // Set start to today
+            start.setFullYear(start.getFullYear() - 5); // Go back 5 years
+            start.setMonth(0, 1);
+            end = new Date();   // End is today
+        }
+
+        if (all === "true") {
+            start = new Date(0); // Unix epoch start time (January 1, 1970)
+            end = new Date();    // End is today
+        }
+
+
+        if (!start || !end) {
+            return res.status(400).json({ error: 'Start and End dates are required.' });
+        }
+
+        // Format start to the beginning of the day
+        start.setHours(0, 0, 0, 0);
+
+        // Format end to the end of the day
+        end.setHours(23, 59, 59, 999);
+
+        // console.log('start', start, 'end', end);
+
+        // Ensure both timestamps are provided
+        if (!start || !end) {
+            return res.status(400).json({ error: "Both startTime and endTime are required." });
+        }
+
+        // Aggregation pipeline
+        const records = await InputHistory.aggregate([
+            {
+                $match: {
+                    user: new mongoose.Types.ObjectId(userId),
+                    createdAt: { $gte: start, $lte: end }
+                }
+            },
+            {
+                $group: {
+                    _id: {
+                        date: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, // Group by date (YYYY-MM-DD)
+                        fuelType: "$fuelType", // Group by fuelType
+                    },
+                    totalCarbonFootprint: { $sum: "$carbonFootprint" }, // Sum of carbonFootprint
+                    count: { $sum: 1 } // Count of records
+                }
+            },
+            {
+                $sort: { "_id.date": 1, "_id.fuelType": 1 } // Sort by fuelType and date
+            }
+        ]);
+
+        return res.status(200).json(records);
+    } catch (error) {
+        console.error(error);
+        return res.status(500).json({ error: "Internal Server Error" });
+    }
+};
+
+const getRouteWiseEmission = async (req, res) => {
+    try {
+        const { userId } = req.params;
+        if (!userId) {
+            throw new Error('User Id is required!');
+        }
+        const routewiseEmission = await RoutewiseEmission.find({ user: userId });
+
+        const routewiseEmissionData = routes.map(route => {
+            const routeData = routewiseEmission?.find(r => r.route === route);
+            const totalEmission = routeData ? routeData.totalEmission : 0;
+            return { route, totalEmission };
+        })
+        // console.log(routewiseEmission);
+        return res.status(200).json({
+            success: true,
+            routewiseEmissionData
+        })
+
+         if (!start || !end) {
+      return res
+        .status(400)
+        .json({ error: "Start and End dates are required." });
+    }
+
+    start.setHours(0, 0, 0, 0);
+    end.setHours(23, 59, 59, 999);
+
+    const matchStage = {
+      createdAt: { $gte: start, $lte: end },
+    };
+
+    // Apply fuel type filter if provided
+    if (fuelType) {
+  matchStage.fuelType = { $regex: new RegExp(fuelType, 'i') }; // Case-insensitive, partial match
+}
+
+    const data = await InputHistory.aggregate([
+      { $match: matchStage },
+      {
+        $project: {
+          vehicleNumber: 1,
+          fuelType: 1,
+          carbonFootprint: { $toDouble: "$carbonFootprint" }, // Ensure numeric data
+          createdAt: 1,
+          updatedAt: 1,
+          pdfUrl: "$pdfUrl",
+        },
+      },
+      {
+        $group: {
+          _id: {
+            date: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+            vehicleNumber: "$vehicleNumber",
+            fuelType: "$fuelType",
+        },
+        totalEmission: { $sum: "$carbonFootprint" },
+        lastUpdated: { $max: "$updatedAt" }, // Get latest updatedAt timestamp
+        pdfUrl: { $first: "$pdfUrl" } 
+        },
+      },
+      { $sort: { "_id.date": 1 } },
+    ]);
+
+    if (data.length === 0) {
+      return res.status(404).json({
+        error: "No carbon footprint data found in the given date range.",
+      });
+    }
+
+    return res.status(200).json({
+  fuelType: fuelType || "All",
+  startDate: start.toISOString().split("T")[0],
+  endDate: end.toISOString().split("T")[0],
+  carbonFootprintData: data.map((item) => ({
+    date: item._id.date,
+    vehicleNumber: item._id.vehicleNumber,
+    fuelType: item._id.fuelType,
+    carbonFootprint: item.totalEmission.toFixed(2),
+    updatedAt: item.lastUpdated
+      ? new Date(item.lastUpdated).toISOString()
+      : null,
+    pdfUrl: item.pdfUrl || null,
+  })),
+});
+    } catch (error) {
+        console.log(error)
+    }
+};
+
+async function getCarbonFootprintByDate(req, res) {
+    try {
+        const { fuelType, startDate, endDate, daily, last7days, monthly, yearly } = req.query;
+
+        let start = startDate && startDate.length > 0 ? new Date(startDate) : null;
+        let end = endDate && endDate.length > 0 ? new Date(endDate) : new Date();
+
+        // Apply default filters based on user selection
+        if (daily === "true") {
+            start = new Date();
+            start.setHours(0, 0, 0, 0);
+            end = new Date();
+            end.setHours(23, 59, 59, 999);
+        } else if (last7days === "true") {
+            start = new Date();
+            start.setDate(start.getDate() - 7);
+        } else if (monthly === "true") {
+            start = new Date();
+            start.setDate(start.getDate() - 30);
+        } else if (yearly === "true") {
+            start = new Date();
+            start.setFullYear(start.getFullYear() - 1);
+        }
+
+        if (!start || !end) {
+            return res.status(400).json({ error: 'Start and End dates are required.' });
+        }
+
+        start.setHours(0, 0, 0, 0);
+        end.setHours(23, 59, 59, 999);
+
+        const matchStage = {
+            createdAt: { $gte: start, $lte: end }
+        };
+
+        // Apply fuel type filter if provided
+        if (fuelType && fuelType.toUpperCase() !== "ALL") {
+    matchStage.fuelType = { $regex: new RegExp(fuelType, 'i') }; 
+}
+
+        const data = await InputHistory.aggregate([
+            { $match: matchStage },
+            {
+                $project: {
+                    vehicleNumber: 1,
+                    fuelType: 1,
+                    carbonFootprint: { $toDouble: "$carbonFootprint" }, // Ensure numeric data
+                    createdAt: 1,
+                    updatedAt: 1,
+                    pdfUrl: 1 
+                },
+            },
+            {
+                $group: {
+                    _id: {
+                        date: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } },
+                        vehicleNumber: "$vehicleNumber",
+                        fuelType: "$fuelType"
+                    },
+                    totalEmission: { $sum: "$carbonFootprint" },
+                    lastUpdated: { $max: "$updatedAt" },  // Get latest updatedAt timestamp 
+                    pdfUrl: { $first: "$pdfUrl" }
+                    
+                    
+                },
+            },
+            { $sort: { "_id.date": 1 } },
+        ]);
+
+        if (data.length === 0) {
+            return res.status(404).json({ error: 'No carbon footprint data found in the given date range.' });
+        }
+
+        return res.status(200).json({
+            fuelType: fuelType || "All",
+            startDate: start.toISOString().split("T")[0],
+            endDate: end.toISOString().split("T")[0],
+            carbonFootprintData: data.map(item => ({
+                date: item._id.date,
+                vehicleNumber: item._id.vehicleNumber,
+                fuelType: item._id.fuelType,
+                carbonFootprint: item.totalEmission.toFixed(2),
+                updatedAt: new Date(item.lastUpdated).toISOString(), // Format updatedAt
+                pdfUrl: item.pdfUrl || null,
+            })),
+        });
+    } catch (error) {
+        console.error('Error fetching carbon footprint data:', error);
+        return res.status(500).json({ error: 'Internal server error.' });
+    }
+}
+
+
+async function getCarbonFootprintByDieselVehiclesByDate1(req, res) {
+    try {
+        const { userId } = req.params;
+
+        // Validate userId
+        if (!mongoose.Types.ObjectId.isValid(userId)) {
+            return res.status(400).json({ error: 'Invalid user ID.' });
+        }
+
+        // Fetch and group diesel vehicle data by date and vehicleNumber
+        const data = await InputHistory.aggregate([
+            {
+                $match: {
+                    user: new mongoose.Types.ObjectId(userId), // Convert userId to ObjectId
+                }
+            },
+            {
+                $project: {
+                    carbonFootprint: { $toDouble: "$carbonFootprint" }, // Ensure carbonFootprint is treated as a number
+                    distance: { $toDouble: "$distance" }, // Ensure distance is treated as a number
+                    createdAt: 1,
+                    vehicleNumber: 1,
+                    fuelType: 1,
+                    updatedAt: 1,
+                    pdfUrl: 1
+                }
+            },
+            {
+                $group: {
+                    _id: {
+                        date: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, // Group by date
+                        vehicleNumber: "$vehicleNumber" // Group by vehicleNumber
+                    },
+                    totalEmission: { $sum: "$carbonFootprint" }, // Sum emissions for each vehicle on the same date
+                    totalDistance: { $sum: "$distance" }, // Sum distances for each vehicle on the same date
+                    fuelType: { $first: "$fuelType" }, // Take the first fuelType in each group
+                    updatedAt: { $first: "$updatedAt" }, // Take the first updatedAt in each group
+                    pdfUrl: { $first: "$pdfUrl" }
+                }
+            },
+            { $sort: { "_id.date": 1, "_id.vehicleNumber": 1 } } // Sort by date and vehicleNumber ascending
+        ]);
+
+        if (data.length === 0) {
+            return res.status(404).json({ error: 'No diesel vehicle data found for the given user ID.' });
+        }
+
+        // Format the response
+        const response = data.map(item => ({
+            date: item._id.date,
+            vehicleNumber: item._id.vehicleNumber,
+            carbonFootprint: item.totalEmission.toFixed(2), // Limit to 2 decimal places
+            totalDistance: item.totalDistance.toFixed(2), // Limit to 2 decimal places
+            fuelType: item.fuelType,
+            updatedAt: item.updatedAt,
+            pdfUrl: item.pdfUrl || null,
+        }));
+
+        return res.status(200).json({
+            userId,
+            carbonFootprintData: response,
+            message: `Diesel vehicle carbon footprint and distance grouped by date and vehicle for user ID ${userId}`
+        });
+    } catch (error) {
+        console.error('Error fetching diesel vehicle carbon footprint by date and vehicle:', error);
+        return res.status(500).json({ error: 'Internal server error.' });
+    }
+}
+
+module.exports = {
+    findCO2Emission, findByVehicleCategory, getCarbonFootPrints, getCarbonFootprintByVehicleNumberbydate,
+    getCarbonFootprintByVehicleNumber, getFuelTypeByVehicleNumber, getCarbonFootprintByDieselVehiclesAllTime,
+    getCarbonFootprintByDieselVehiclesByDate, ownerVehicleInfo, getRouteWiseEmission, getCarbonFootprintByDate,
+    getCarbonFootprintByDieselVehiclesByDate1, savePdfFromFrontend
+};
