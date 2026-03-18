@@ -49,9 +49,11 @@ const queryRoutes = require('./routes/query');
 const kycUploadRoutes = require('./routes/kycUpload');
 const adminKycRoutes = require('./routes/adminKyc');
 
+const locationRoutes = require('./routes/locationRoutes');
 
 
 
+app.use('/api', locationRoutes);
 app.use('/api/auth', auth1Routes);
 app.use('/', authRoutes);
 app.use('/api/otp', otpRoutes);
