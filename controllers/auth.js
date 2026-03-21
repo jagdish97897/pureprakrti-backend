@@ -124,6 +124,7 @@ async function login(req, res) {
         userName: existingUser.userName,
         mobileNumber: existingUser.mobileNumber,
         baseUsername: existingUser.baseUsername,
+        personalVehicle: existingUser.personalVehicle ?? null,
         // image:existingUser.image,
         token: token,
       },
